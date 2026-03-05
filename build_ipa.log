@@ -1,0 +1,6 @@
+Starting build...
+ld: unknown option: -Xlinker
+warning: Run script build phase 'Run Script' will be run during every build because it does not specify any outputs. To address this issue, either add output dependencies to the script phase, or configure it to run in every build by unchecking "Based on dependency analysis" in the script phase. (in target 'iosApp' from project 'iosApp')
+** BUILD FAILED **
+
+IPA exported to ~/Desktop/MiaChat.ipa

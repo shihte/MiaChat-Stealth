@@ -1,0 +1,33 @@
+# macOS
+.DS_Store
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+local.properties
+.gradle/
+
+# Build
+build/
+*/build/
+*/*/build/
+.cxx/
+capture/
+
+# iOS / Xcode
+xcuserdata/
+DerivedData/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcshareddata/SwiftPackageManager/
+iosApp/build/
+iosApp/DerivedData/
+
+# Kotlin Multiplatform
+.kotlin/
+.compose.state/
+
+# Mac / Temp
+tmp/
+*.ipa
+.swiftpm/
