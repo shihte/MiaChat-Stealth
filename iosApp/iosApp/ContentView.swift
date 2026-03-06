@@ -28,12 +28,12 @@ struct ContentView: View {
                     Circle()
                         .fill(manager.connectedPeers.isEmpty ? Color.red : Color.green)
                         .frame(width: 10, height: 10)
-                    Text(manager.connectedPeers.isEmpty ? "搜尋中..." : "已連線 \(manager.connectedPeers.count) 台")
+                    Text(manager.connectedPeers.isEmpty ? "搜尋中..." : "頻道訊號穩定")
                         .font(.subheadline)
                     Spacer()
-                    Text(cryptlinkLoaded ? "🔒 已加密" : "⚠️ 明文")
+                    Text(cryptlinkLoaded ? "🔒 已加密" : "📢 公開頻道")
                         .font(.caption)
-                        .foregroundColor(cryptlinkLoaded ? .green : .orange)
+                        .foregroundColor(cryptlinkLoaded ? .green : .secondary)
                 }
                 .padding(.horizontal).padding(.vertical, 8)
                 .background(Color(UIColor.secondarySystemBackground))
@@ -127,7 +127,7 @@ struct ContentView: View {
         .onChange(of: pendingImageData) { data in
             guard let data = data else { return }
             _ = manager.sendImage(data, displayName: displayName)
-            let msg = ChatMessage(text: "\(cryptlinkLoaded ? "🔒" : "📢") 我傳送了一張圖片",
+            let msg = ChatMessage(text: "\(cryptlinkLoaded ? "🔒" : "📢") 已傳送圖片",
                                   imageData: data, isEncrypted: cryptlinkLoaded)
             manager.messages.append(msg)
             if manager.messages.count > MultipeerManager.maxMessages { manager.messages.removeFirst() }
@@ -175,6 +175,28 @@ struct ContentView: View {
                 Section(header: Text("安全")) {
                     Button("🔥 刪除所有蹤跡") { deleteAllTraces(); showSettings = false }
                         .foregroundColor(.red)
+                }
+                
+                if !manager.availablePeers.isEmpty {
+                    Section(header: Text("附近的頻道"), footer: Text("偵測到公開訊號。點擊按鈕可嘗試建立臨時連線。")) {
+                        ForEach(manager.availablePeers, id: \.self) { peer in
+                            HStack {
+                                Image(systemName: "antenna.radiowaves.left.and.right")
+                                    .foregroundColor(.blue)
+                                Text("偵測到行動裝置")
+                                    .font(.subheadline)
+                                Spacer()
+                                Button("同意配對") {
+                                    manager.invitePeer(peer)
+                                }
+                                .buttonStyle(BorderlessButtonStyle())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.accentColor.opacity(0.1))
+                                .cornerRadius(6)
+                            }
+                        }
+                    }
                 }
             }
             .navigationTitle("設定")

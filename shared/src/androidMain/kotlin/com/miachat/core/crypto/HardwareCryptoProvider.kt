@@ -75,4 +75,13 @@ actual class HardwareCryptoProvider actual constructor() {
             data[i] = 0x00
         }
     }
+
+    actual fun generateX25519KeyPair(): Pair<ByteArray, ByteArray> {
+        // Placeholder for Android Keystore ECDH implementation
+        return Pair(ByteArray(32), ByteArray(32))
+    }
+
+    actual fun performECDH(privateKey: ByteArray, publicKey: ByteArray): ByteArray {
+        return ByteArray(32)
+    }
 }

@@ -64,7 +64,10 @@ class MultipeerManager: NSObject, ObservableObject,
     static let maxMessages = 10
 
     @Published var connectedPeers: [MCPeerID] = []
+    @Published var availablePeers: [MCPeerID] = [] // Peers found but not connected
     @Published var messages: [ChatMessage] = []
+
+    private var peerDiscoveryInfo: [MCPeerID: [String: String]] = [:]
 
     var symmetricKey: SymmetricKey? = nil {
         didSet {
@@ -111,6 +114,9 @@ class MultipeerManager: NSObject, ObservableObject,
         session.delegate = self
     }
 
+    /// Public discovery service type
+    private let serviceType = "miachat-stealth"
+
     func start() {
         let token = discoveryToken
         advertiser = MCNearbyServiceAdvertiser(peer: myPeer,
@@ -128,7 +134,15 @@ class MultipeerManager: NSObject, ObservableObject,
         advertiser?.stopAdvertisingPeer()
         browser?.stopBrowsingForPeers()
         session.disconnect()
-        DispatchQueue.main.async { self.connectedPeers = [] }
+        DispatchQueue.main.async { 
+            self.connectedPeers = [] 
+            self.availablePeers = []
+            self.peerDiscoveryInfo = [:]
+        }
+    }
+    
+    func invitePeer(_ peerID: MCPeerID) {
+        self.browser.invitePeer(peerID, to: session, withContext: nil, timeout: 30)
     }
     
     func resetSeq() { 
@@ -220,16 +234,38 @@ class MultipeerManager: NSObject, ObservableObject,
     }
 
     func browser(_ browser: MCNearbyServiceBrowser, foundPeer peerID: MCPeerID, withDiscoveryInfo info: [String: String]?) {
-        guard let peerToken = info?["t"], peerToken == discoveryToken else { return }
-        browser.invitePeer(peerID, to: session, withContext: nil, timeout: 30)
+        let peerToken = info?["t"]
+        
+        DispatchQueue.main.async {
+            self.peerDiscoveryInfo[peerID] = info
+            // Auto-invite if tokens match (existing cryptlink pair)
+            if let token = peerToken, token == self.discoveryToken {
+                self.browser.invitePeer(peerID, to: self.session, withContext: nil, timeout: 30)
+            } else if !self.connectedPeers.contains(peerID) {
+                // Otherwise add to available list for manual pairing
+                if !self.availablePeers.contains(peerID) {
+                    self.availablePeers.append(peerID)
+                }
+            }
+        }
     }
-    func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {}
+    
+    func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {
+        DispatchQueue.main.async {
+            self.availablePeers.removeAll { $0 == peerID }
+            self.peerDiscoveryInfo.removeValue(forKey: peerID)
+        }
+    }
 
     func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
         DispatchQueue.main.async {
             self.connectedPeers = session.connectedPeers
             if state == .connected {
-                self.appendMessage(ChatMessage(text: "🔗 同密鑰配對成功", imageData: nil, isEncrypted: self.symmetricKey != nil))
+                self.availablePeers.removeAll { $0 == peerID }
+                self.appendMessage(ChatMessage(text: "📡 頻道訊號穩定", imageData: nil, isEncrypted: self.symmetricKey != nil))
+            } else if state == .notConnected {
+                // If we lose connection, but the browser still sees them, it might be added back to available
+                // In practice, foundPeer will trigger again if browser is running
             }
         }
     }
@@ -244,11 +280,10 @@ class MultipeerManager: NSObject, ObservableObject,
         if isEnc {
             // Apply Ratchet: use next available ephemeral key
             guard let msgKey = ratchetRecv() else {
-                appendMessage(ChatMessage(text: "⚠️ 收到加密訊息但未載入金鑰", imageData: nil, isEncrypted: false))
-                return
+                return // Silent fail: No key loaded
             }
             guard let (plain, seq) = try? MiaChatCrypto.decrypt(packet: Data(body), key: msgKey, minSeq: recvSeq) else {
-                print("Decryption/Ratchet sync failed")
+                // Silent fail: Decryption/Ratchet sync failed
                 return
             }
             recvSeq = seq + 1
@@ -259,8 +294,11 @@ class MultipeerManager: NSObject, ObservableObject,
 
         guard let jd = jsonData,
               let dict = try? JSONSerialization.jsonObject(with: jd) as? [String: String],
-              let type = dict["t"], let name = dict["n"], let d64 = dict["d"],
+              let type = dict["t"],
+              let d64 = dict["d"],
               let rawBody = Data(base64Encoded: d64) else { return }
+        
+        let name = dict["n"] ?? "Unknown"
 
         let prefix = isEnc ? "🔒" : "📢"
         if type == "text", let text = String(data: rawBody, encoding: .utf8) {

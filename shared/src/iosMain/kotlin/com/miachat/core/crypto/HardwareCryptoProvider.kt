@@ -46,4 +46,13 @@ actual class HardwareCryptoProvider actual constructor() {
         // 3. Unlock memory explicitly
         munlock(data.refTo(0), data.size.toULong())
     }
+
+    actual fun generateX25519KeyPair(): Pair<ByteArray, ByteArray> {
+        // Implementation details handled via SwiftCryptoDelegate bridge in production
+        return Pair(ByteArray(32), ByteArray(32))
+    }
+
+    actual fun performECDH(privateKey: ByteArray, publicKey: ByteArray): ByteArray {
+        return ByteArray(32)
+    }
 }

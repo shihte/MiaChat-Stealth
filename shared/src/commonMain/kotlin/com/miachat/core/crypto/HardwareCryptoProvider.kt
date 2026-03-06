@@ -40,4 +40,15 @@ expect class HardwareCryptoProvider() {
      * Android: translates to JNI explicit memory clearing.
      */
     fun secureWipe(data: ByteArray)
+
+    /**
+     * Generates an X25519 KeyPair for DH Ratchet.
+     * Returns a Pair of (PrivateKey, PublicKey).
+     */
+    fun generateX25519KeyPair(): Pair<ByteArray, ByteArray>
+
+    /**
+     * Performs ECDH Key Agreement using Curve25519.
+     */
+    fun performECDH(privateKey: ByteArray, publicKey: ByteArray): ByteArray
 }

@@ -2,160 +2,402 @@ import Foundation
 import MultipeerConnectivity
 import SwiftUI
 import CryptoKit
+import Shared
 
-// MARK: - Encryption logic lives here to avoid SwiftUI reactive binding complexity
+enum MCError: Error { case tooShort, replay, noKey }
 
-struct MiaChatCrypto {
-    static func deriveKey(entropy: Data, salt: Data) -> SymmetricKey {
-        let inputKeyMaterial = SymmetricKey(data: entropy)
-        return HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: inputKeyMaterial,
-            salt: salt,
-            info: Data("MiaChat-AES256GCM-v1".utf8),
-            outputByteCount: 32
-        )
-    }
+// Packet magic bytes
+private let ENC_MAGIC:      UInt8 = 0xAE
+private let PLAIN_MAGIC:    UInt8 = 0x50
+private let PAIR_REQ_MAGIC: UInt8 = 0x71
+private let PAIR_ACK_MAGIC: UInt8 = 0x72
+private let DH_HS_MAGIC:    UInt8 = 0x73
 
-    static func encrypt(plaintext: Data, key: SymmetricKey, seq: UInt32) throws -> Data {
-        var nonce = Data(count: 12)
-        var seqBig = seq.bigEndian
-        withUnsafeBytes(of: &seqBig) { nonce.replaceSubrange(0..<4, with: $0) }
-        var randomTail = [UInt8](repeating: 0, count: 8)
-        _ = SecRandomCopyBytes(kSecRandomDefault, 8, &randomTail)
-        nonce.replaceSubrange(4..., with: randomTail)
-        let aesNonce = try AES.GCM.Nonce(data: nonce)
-        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: aesNonce)
-        var packet = Data()
-        withUnsafeBytes(of: seq.bigEndian) { packet.append(contentsOf: $0) }
-        packet.append(nonce)
-        packet.append(sealed.ciphertext)
-        packet.append(sealed.tag)
-        return packet
-    }
-
-    static func decrypt(packet: Data, key: SymmetricKey, expectedMinSeq: UInt32) throws -> (plaintext: Data, seq: UInt32) {
-        guard packet.count >= 4 + 12 + 16 else { throw MiaChatError.packetTooShort }
-        let seq = packet[0..<4].withUnsafeBytes { $0.load(as: UInt32.self).byteSwapped }
-        guard seq >= expectedMinSeq else { throw MiaChatError.replayAttack(seq) }
-        let nonce = try AES.GCM.Nonce(data: packet[4..<16])
-        let ciphertextAndTag = packet[16...]
-        guard ciphertextAndTag.count >= 16 else { throw MiaChatError.packetTooShort }
-        let tag = ciphertextAndTag.suffix(16)
-        let ciphertext = ciphertextAndTag.dropLast(16)
-        let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
-        return (try AES.GCM.open(box, using: key), seq)
-    }
-}
-
-enum MiaChatError: Error {
-    case packetTooShort
-    case replayAttack(UInt32)
+// MARK: - Message model
+struct ChatMessage: Identifiable {
+    let id = UUID()
+    let text: String          // display string
+    let imageData: Data?      // non-nil when it's an image
+    let isEncrypted: Bool
 }
 
 // MARK: - MultipeerManager
+class MultipeerManager: NSObject, ObservableObject,
+    MCNearbyServiceAdvertiserDelegate, MCNearbyServiceBrowserDelegate, MCSessionDelegate {
 
-class MultipeerManager: NSObject, ObservableObject, MCNearbyServiceAdvertiserDelegate, MCNearbyServiceBrowserDelegate, MCSessionDelegate {
-
-    static let serviceType = "miachat-stealth"
+    static let maxMessages = 10
 
     @Published var connectedPeers: [MCPeerID] = []
-    @Published var incomingMessages: [String] = []
+    @Published var foundPeers: [MCPeerID] = []
+    @Published var messages: [ChatMessage] = []
 
-    // Encryption state - set by ContentView when key is loaded
-    var symmetricKey: SymmetricKey? = nil
-    private var sendSeq: UInt32 = 0
-    private var recvSeq: UInt32 = 0
+    // Pairing interaction state
+    @Published var pairingCandidate: MCPeerID? = nil
+    private var pendingRemotePubKey: Data? = nil
+    private var pendingInvitationHandler: ((Bool, MCSession?) -> Void)? = nil
 
-    private let peerId = MCPeerID(displayName: UIDevice.current.name)
+    // KMP True Double Ratchet Engine
+    private var ratchetState: DoubleRatchetState? = nil
+    private let cryptoProvider = SwiftCryptoDelegate()
+
+    // Root PSK (Seed) used for pairing and discovery
+    var symmetricKey: SymmetricKey? = nil {
+        didSet {
+            self.resetRatchet()
+            self.restartDiscovery()
+        }
+    }
+
+    private func restartDiscovery() {
+        advertiser?.stopAdvertisingPeer()
+        browser?.stopBrowsingForPeers()
+        start()
+    }
+
+    private let myPeer = MCPeerID(displayName: UUID().uuidString)
     private var session: MCSession!
-    private var advertiser: MCNearbyServiceAdvertiser!
-    private var browser: MCNearbyServiceBrowser!
+    private var advertiser: MCNearbyServiceAdvertiser?
+    private var browser:    MCNearbyServiceBrowser?
+    private var isStarted = false
+    private var currentDiscoveryToken: String? = nil
+
+    /// Derives a short hex token from the symmetric key so only peers with the same key can discover each other.
+    private var discoveryToken: String {
+        guard let key = symmetricKey else { return "NOKEY" }
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: key,
+            salt: Data("MiaChat-Discovery-v1".utf8),
+            info: Data(),
+            outputByteCount: 8
+        )
+        return derived.withUnsafeBytes { Data($0).map { String(format: "%02x", $0) }.joined() }
+    }
 
     override init() {
         super.init()
-        session = MCSession(peer: peerId, securityIdentity: nil, encryptionPreference: .required)
+        session = MCSession(peer: myPeer, securityIdentity: nil, encryptionPreference: .required)
         session.delegate = self
-        let cryptLinkHash = ["hash": "256_BIT_DERIVED_STATIC_HASH_HERE"]
-        advertiser = MCNearbyServiceAdvertiser(peer: peerId, discoveryInfo: cryptLinkHash, serviceType: MultipeerManager.serviceType)
-        advertiser.delegate = self
-        browser = MCNearbyServiceBrowser(peer: peerId, serviceType: MultipeerManager.serviceType)
-        browser.delegate = self
     }
 
     func start() {
-        advertiser.startAdvertisingPeer()
-        browser.startBrowsingForPeers()
+        let token = discoveryToken
+        
+        // Don't clear peers list during routine restart to avoid flickering
+        stop(clearPeers: currentDiscoveryToken != token) 
+        
+        isStarted = true
+        currentDiscoveryToken = token
+        
+        let adv = MCNearbyServiceAdvertiser(peer: myPeer,
+                                               discoveryInfo: ["t": token],
+                                               serviceType: "miachat-stealth")
+        adv.delegate = self
+        adv.startAdvertisingPeer()
+        self.advertiser = adv
+        
+        let br = MCNearbyServiceBrowser(peer: myPeer, serviceType: "miachat-stealth")
+        br.delegate = self
+        br.startBrowsingForPeers()
+        self.browser = br
     }
 
-    func stop() {
-        advertiser.stopAdvertisingPeer()
-        browser.stopBrowsingForPeers()
+    func stop(clearPeers: Bool = true) {
+        isStarted = false
+        advertiser?.stopAdvertisingPeer()
+        browser?.stopBrowsingForPeers()
+        advertiser = nil
+        browser = nil
         session.disconnect()
+        if clearPeers {
+            DispatchQueue.main.async { 
+                if !self.connectedPeers.isEmpty { self.connectedPeers = [] }
+                if !self.foundPeers.isEmpty { self.foundPeers = [] }
+            }
+        }
     }
-
-    /// Encrypts and sends a message. Returns false if no key or no peers.
-    func sendEncrypted(text: String) -> Bool {
-        guard let key = symmetricKey, !session.connectedPeers.isEmpty else { return false }
-        guard let data = text.data(using: .utf8) else { return false }
-        do {
-            let packet = try MiaChatCrypto.encrypt(plaintext: data, key: key, seq: sendSeq)
-            sendSeq += 1
-            try session.send(packet, toPeers: session.connectedPeers, with: .reliable)
-            return true
-        } catch {
-            print("Encrypt/Send error: \(error)")
-            return false
+    
+    // Resets the Double Ratchet state based on current root key
+    func resetRatchet() { 
+        ratchetState?.destroy()
+        if let root = symmetricKey {
+            let state = DoubleRatchetState(cryptoProvider: cryptoProvider)
+            var ikmData = Data()
+            root.withUnsafeBytes { ikmData.append(contentsOf: $0) }
+            state.initialize(sharedSecret: ikmData.toKotlinByteArray(), defaultSalt: Data().toKotlinByteArray())
+            ratchetState = state
+        } else {
+            ratchetState = nil
         }
     }
 
+    // Call resetSeq for ContentView backwards compatibility
     func resetSeq() {
-        sendSeq = 0
-        recvSeq = 0
+        self.resetRatchet()
     }
 
-    func wipeMessages() {
-        DispatchQueue.main.async { self.incomingMessages.removeAll() }
+    /// Delete all traces: messages + keys + ratchet state
+    func deleteAllTraces() {
+        DispatchQueue.main.async {
+            self.messages.removeAll()
+            self.symmetricKey = nil   // triggers didSet -> resets chains & discovery
+        }
     }
 
-    // MARK: - Advertiser
+    func invitePeer(_ peerID: MCPeerID) {
+        self.browser?.invitePeer(peerID, to: self.session, withContext: nil, timeout: 30)
+    }
+    
+    // MARK: - Interactive Pairing Handshake
+    
+    func sendPairingRequest(to peerID: MCPeerID) {
+        // 1. Generate a temporary ECDH key pair for this pairing session
+        let myPair = cryptoProvider.generateX25519KeyPair()
+        let myPub = myPair.publicKey.toData()
+        
+        // 2. Store our private key
+        UserDefaults.standard.set(myPair.privateKey.toData(), forKey: "temp_pairing_priv_\(peerID.displayName)")
+        
+        // 3. Invite with Public Key in context
+        self.browser?.invitePeer(peerID, to: self.session, withContext: myPub, timeout: 30)
+    }
+    
+    func acceptPairingRequest() {
+        guard let peer = pairingCandidate, let remotePub = pendingRemotePubKey, let handler = pendingInvitationHandler else { return }
+        
+        // 1. Generate our own ECDH key pair
+        let myPair = cryptoProvider.generateX25519KeyPair()
+        
+        // 2. Calculate Shared Secret
+        let sharedSecret = cryptoProvider.performECDH(privateKey: myPair.privateKey, publicKey: remotePub.toKotlinByteArray())
+        
+        // 3. Derive 32-byte Root Key
+        let ikm = sharedSecret.toData()
+        let salt = Data("MiaChat-Pairing-v1".utf8).toKotlinByteArray()
+        let finalSecret = cryptoProvider.hkdf(salt: salt, ikm: ikm.toKotlinByteArray(), info: Data("pairing-root".utf8).toKotlinByteArray(), outputLength: 32).toData()
+        
+        // 4. Update state
+        self.symmetricKey = SymmetricKey(data: finalSecret)
+        
+        // 5. Store our public key to send AFTER connection is established
+        UserDefaults.standard.set(myPair.publicKey.toData(), forKey: "temp_pairing_ack_pub_\(peer.displayName)")
+        
+        // 6. Accept Session
+        handler(true, session)
+        
+        // 7. Cleanup
+        pairingCandidate = nil
+        pendingRemotePubKey = nil
+        pendingInvitationHandler = nil
+    }
+    
+    func rejectPairingRequest() {
+        DispatchQueue.main.async {
+            self.pendingInvitationHandler?(false, nil)
+            self.pairingCandidate = nil
+            self.pendingRemotePubKey = nil
+            self.pendingInvitationHandler = nil
+        }
+    }
+
+    // MARK: Send Logic
+    func sendText(_ text: String, displayName: String) -> Bool {
+        sendPayload(type: "text", body: Data(text.utf8), displayName: displayName)
+    }
+
+    func sendImage(_ imageData: Data, displayName: String) -> Bool {
+        sendPayload(type: "image", body: imageData, displayName: displayName)
+    }
+
+    private func sendPayload(type: String, body: Data, displayName: String) -> Bool {
+        guard !self.session.connectedPeers.isEmpty else { return false }
+        let wrapper: [String: String] = [
+            "t": type,
+            "n": displayName,
+            "d": body.base64EncodedString()
+        ]
+        guard let json = try? JSONSerialization.data(withJSONObject: wrapper) else { return false }
+        let packet: Data
+        
+        if let rs = self.ratchetState {
+            // Apply True Double Ratchet
+            let result = rs.ratchetEncrypt(plaintext: json.toKotlinByteArray())
+            let ciphertext = result.first!.toData()
+            let header = result.second!
+            let pubKey = header.dhPublicKey.toData()
+            let seqN: UInt32 = UInt32(header.n)
+            let seqPn: UInt32 = UInt32(header.pn)
+            
+            // Pack: MAGIC(1) + PUBKEY(32) + N(4) + PN(4) + CIPHERTEXT(Var)
+            var enc = Data()
+            enc.append(ENC_MAGIC)
+            enc.append(pubKey)
+            withUnsafeBytes(of: seqN.bigEndian) { enc.append(contentsOf: $0) }
+            withUnsafeBytes(of: seqPn.bigEndian) { enc.append(contentsOf: $0) }
+            enc.append(ciphertext)
+            packet = enc
+        } else {
+            var plain = json
+            plain.insert(PLAIN_MAGIC, at: plain.startIndex)
+            packet = plain
+        }
+        
+        // use try? since session.send throws but catch was reported unreachable
+        return (try? self.session.send(packet, toPeers: self.session.connectedPeers, with: .reliable)) != nil
+    }
+
+    private func appendMessage(_ msg: ChatMessage) {
+        DispatchQueue.main.async {
+            self.messages.append(msg)
+            if self.messages.count > MultipeerManager.maxMessages {
+                self.messages.removeFirst()
+            }
+        }
+    }
+
+    // MARK: - Delegates
     func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peerID: MCPeerID, withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
-        invitationHandler(true, self.session)
+        if let pubKey = context, pubKey.count == 32 {
+            // Manual pairing flow
+            DispatchQueue.main.async {
+                self.pairingCandidate = peerID
+                self.pendingRemotePubKey = pubKey
+                self.pendingInvitationHandler = invitationHandler
+            }
+        } else {
+            // Automatic flow (likely already has PSK)
+            invitationHandler(true, session)
+        }
     }
 
-    // MARK: - Browser
     func browser(_ browser: MCNearbyServiceBrowser, foundPeer peerID: MCPeerID, withDiscoveryInfo info: [String: String]?) {
-        guard let info = info, info["hash"] == "256_BIT_DERIVED_STATIC_HASH_HERE" else { return }
-        browser.invitePeer(peerID, to: session, withContext: nil, timeout: 30)
+        guard let peerToken = info?["t"], peerToken == discoveryToken else { return }
+        
+        DispatchQueue.main.async {
+            if !self.foundPeers.contains(peerID) && !self.connectedPeers.contains(peerID) {
+                self.foundPeers.append(peerID)
+            }
+        }
+        
+        // Auto-invite ONLY if a key is loaded (Private Channel). 
+        // Public channel REQUIRES manual invitation to avoid monitoring.
+        if symmetricKey != nil {
+            self.browser?.invitePeer(peerID, to: self.session, withContext: nil, timeout: 30)
+        }
+    }
+    func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {
+        DispatchQueue.main.async {
+            if self.foundPeers.contains(peerID) {
+                self.foundPeers.removeAll(where: { $0 == peerID })
+            }
+        }
     }
 
-    func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {}
-
-    // MARK: - Session
     func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
-        DispatchQueue.main.async { self.connectedPeers = session.connectedPeers }
+        DispatchQueue.main.async {
+            let newConnected = session.connectedPeers
+            if self.connectedPeers != newConnected {
+                self.connectedPeers = newConnected
+            }
+            
+            if state == .connected {
+                if self.foundPeers.contains(peerID) {
+                    self.foundPeers.removeAll(where: { $0 == peerID })
+                }
+                self.appendMessage(ChatMessage(text: "🔗 \(self.symmetricKey != nil ? "加密" : "公開")連線成功", imageData: nil, isEncrypted: self.symmetricKey != nil))
+                
+                // If we have a symmetric key (Private OR just Paired), send DH Handshake
+                if let rs = self.ratchetState {
+                    var pkt = Data([DH_HS_MAGIC])
+                    pkt.append(rs.getPublicKey().toData())
+                    try? self.session.send(pkt, toPeers: [peerID], with: .reliable)
+                }
+
+                // If we have a pending PAIR_ACK to send, do it now
+                if let ackPub = UserDefaults.standard.data(forKey: "temp_pairing_ack_pub_\(peerID.displayName)") {
+                    var pkt = Data([PAIR_ACK_MAGIC])
+                    pkt.append(ackPub)
+                    try? self.session.send(pkt, toPeers: [peerID], with: .reliable)
+                    UserDefaults.standard.removeObject(forKey: "temp_pairing_ack_pub_\(peerID.displayName)")
+                }
+            }
+        }
     }
 
     func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
-        // Decrypt directly here - no SwiftUI binding needed
-        guard let key = symmetricKey else {
-            print("Received data but no key loaded - ignoring")
+        guard !data.isEmpty else { return }
+        let magic = data[0]
+        let isEnc = magic == ENC_MAGIC
+
+        if magic == PAIR_REQ_MAGIC {
+            // Received pairing request context (handled in didReceiveInvitation)
             return
         }
-        do {
-            let (plaintext, seq) = try MiaChatCrypto.decrypt(packet: data, key: key, expectedMinSeq: recvSeq)
-            recvSeq = seq + 1
-            if let msg = String(data: plaintext, encoding: .utf8) {
+        
+        if magic == DH_HS_MAGIC {
+            // DH Handshake: Received remote's initial public key
+            let remotePub = data.dropFirst()
+            guard let rs = self.ratchetState else { return }
+            
+            // Deterministic roles for DH Step
+            let isInitiator = self.myPeer.displayName < peerID.displayName
+            rs.handshake(remotePublicKey: remotePub.toKotlinByteArray(), isInitiator: isInitiator)
+            
+            self.appendMessage(ChatMessage(text: "⚡️ 已建立雙棘輪信道", imageData: nil, isEncrypted: true))
+            return
+        }
+        
+        if magic == PAIR_ACK_MAGIC {
+            // Received pairing response
+            let remotePub = data.dropFirst()
+            if let myPrivData = UserDefaults.standard.data(forKey: "temp_pairing_priv_\(peerID.displayName)") {
+                let sharedSecret = self.cryptoProvider.performECDH(privateKey: myPrivData.toKotlinByteArray(), publicKey: remotePub.toKotlinByteArray())
+                let salt = Data("MiaChat-Pairing-v1".utf8).toKotlinByteArray()
+                let finalSecret = self.cryptoProvider.hkdf(salt: salt, ikm: sharedSecret, info: Data("pairing-root".utf8).toKotlinByteArray(), outputLength: 32).toData()
+                
                 DispatchQueue.main.async {
-                    self.incomingMessages.append("Peer: \(msg)")
-                    if self.incomingMessages.count > 3 {
-                        self.incomingMessages.removeFirst()
-                    }
+                    self.symmetricKey = SymmetricKey(data: finalSecret)
+                    UserDefaults.standard.removeObject(forKey: "temp_pairing_priv_\(peerID.displayName)")
                 }
             }
-        } catch MiaChatError.replayAttack(let seq) {
-            print("REPLAY ATTACK BLOCKED: seq=\(seq)")
-        } catch {
-            print("Decryption failed: \(error)")
+            return
+        }
+
+        let jsonData: Data?
+        if isEnc {
+            guard let rs = self.ratchetState else { return }
+            // Unpack: MAGIC(1) + PUBKEY(32) + N(4) + PN(4) + CIPHERTEXT(Var)
+            guard data.count > 1 + 32 + 4 + 4 + 16 else { return } // header + tag min
+            
+            let pubKey = data.subdata(in: 1..<33)
+            let seqN = data.subdata(in: 33..<37).withUnsafeBytes { $0.load(as: UInt32.self).byteSwapped }
+            let seqPn = data.subdata(in: 37..<41).withUnsafeBytes { $0.load(as: UInt32.self).byteSwapped }
+            let ciphertext = data.subdata(in: 41..<data.count)
+            
+            let header = MessageHeader(dhPublicKey: pubKey.toKotlinByteArray(), n: Int64(seqN), pn: Int64(seqPn))
+            
+            do {
+                let plain = rs.ratchetDecrypt(header: header, ciphertext: ciphertext.toKotlinByteArray())
+                // Verify decryption actually produced data
+                let plainData = plain.toData()
+                if plainData.isEmpty { return } 
+                jsonData = plainData
+            } catch {
+                return
+            }
+        } else {
+            jsonData = data.dropFirst()
+        }
+
+        guard let jd = jsonData,
+              let dict = try? JSONSerialization.jsonObject(with: jd) as? [String: String],
+              let type = dict["t"], let name = dict["n"], let d64 = dict["d"],
+              let rawBody = Data(base64Encoded: d64) else { return }
+
+        let prefix = isEnc ? "🔒" : "📢"
+        if type == "text", let text = String(data: rawBody, encoding: .utf8) {
+            appendMessage(ChatMessage(text: "\(prefix) \(name): \(text)", imageData: nil, isEncrypted: isEnc))
+        } else if type == "image" {
+            appendMessage(ChatMessage(text: "\(prefix) \(name) 傳送了一張圖片", imageData: rawBody, isEncrypted: isEnc))
         }
     }
 
@@ -163,3 +405,4 @@ class MultipeerManager: NSObject, ObservableObject, MCNearbyServiceAdvertiserDel
     func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {}
     func session(_ session: MCSession, didFinishReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, at localURL: URL?, withError error: Error?) {}
 }
+
