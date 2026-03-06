@@ -243,24 +243,28 @@ struct ContentView: View {
 
     private func loadCryptlink(from url: URL) {
         let isSecurityScoped = url.startAccessingSecurityScopedResource()
+        defer { if isSecurityScoped { url.stopAccessingSecurityScopedResource() } }
 
         do {
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
-            if isSecurityScoped { url.stopAccessingSecurityScopedResource() }
+            var data: Data?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: nil)
+            { coordinatedURL in
+                data = try? Data(contentsOf: coordinatedURL)
+            }
+            let finalData = data ?? (try Data(contentsOf: url))
 
-            guard data.count == 64 else {
-                alertMsg = "格式錯誤：需 64 bytes，實為 \(data.count) bytes。"
+            guard finalData.count == 64 else {
+                alertMsg = "格式錯誤：需 64 bytes，實為 \(finalData.count) bytes。"
                 showAlert = true
                 return
             }
             manager.symmetricKey = MiaChatCrypto.deriveKey(
-                entropy: Data(data[0..<32]), salt: Data(data[32..<64]))
+                entropy: Data(finalData[0..<32]), salt: Data(finalData[32..<64]))
             manager.resetSeq()
             cryptlinkLoaded = true
             alertMsg = "金鑰載入成功，已啟用端對端加密。"
             showAlert = true
         } catch {
-            if isSecurityScoped { url.stopAccessingSecurityScopedResource() }
             alertMsg = "讀取金鑰檔案失敗：\(error.localizedDescription)"
             showAlert = true
         }
